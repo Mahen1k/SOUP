@@ -21,7 +21,8 @@ reproducing 70+ versions of notes.
   key and rebuilding NF4 `Params4bit` views from validated per-weight metadata.
   `qwen3_5_moe` / `qwen3_5_moe_text` route through the existing qwen3 streamer,
   and live validation was run on `Qwen/Qwen3.5-35B-A3B` with layer streaming,
-  NF4, MoE LoRA target resolution and a 3072-token SFT dataset.
+  NF4, MoE LoRA target resolution and a 3072-token SFT dataset. Non-CUDA
+  installs also skip page-locking, keeping the RAM source on CPU under MPS.
 
 - **`eval.ship.noise_floor` is now committable to `soup.yaml` (#406).** Every
   `soup ship` gate-policy flag was settable in a committed config and read back by
