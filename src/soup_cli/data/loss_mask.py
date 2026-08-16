@@ -27,7 +27,6 @@ Two strategies:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
 from typing import Any, Optional, Sequence
 
 IGNORE_INDEX = -100
@@ -43,41 +42,6 @@ def _validate_max_length(max_length: int) -> None:
 def _check_messages(messages: Sequence[dict]) -> None:
     if not messages:
         raise ValueError("messages list is empty")
-
-
-def _as_token_id_list(value: Any) -> Optional[list[int]]:
-    if value is None:
-        return None
-    if isinstance(value, (str, bytes)):
-        return None
-    if not isinstance(value, Iterable):
-        return None
-    result = list(value)
-    if not all(isinstance(tok, int) and not isinstance(tok, bool) for tok in result):
-        return None
-    return result
-
-
-def _as_mask_list(value: Any) -> Optional[list[int]]:
-    if value is None:
-        return None
-    if isinstance(value, (str, bytes)):
-        return None
-    if not isinstance(value, Iterable):
-        return None
-    result = list(value)
-    if not all(isinstance(flag, (bool, int)) for flag in result):
-        return None
-    return [1 if flag else 0 for flag in result]
-
-
-def _mapping_value(out: Any, key: str) -> Any:
-    if isinstance(out, Mapping) or hasattr(out, "get"):
-        try:
-            return out.get(key)
-        except Exception:
-            return None
-    return None
 
 
 def _apply_template_with_mask(
@@ -97,17 +61,15 @@ def _apply_template_with_mask(
     except TypeError:
         # Old HF that doesn't recognise return_assistant_tokens_mask.
         return None
-    if not isinstance(out, Mapping) and not hasattr(out, "get"):
+    if not isinstance(out, dict):
         return None
-    ids = _as_token_id_list(_mapping_value(out, "input_ids"))
-    masks = _as_mask_list(_mapping_value(out, "assistant_masks"))
+    masks = out.get("assistant_masks")
+    ids = out.get("input_ids")
     if masks is None or ids is None:
         return None
     if len(masks) != len(ids):
         return None
-    if any(msg.get("role") == "assistant" for msg in messages) and not any(masks):
-        return None
-    return ids, masks
+    return list(ids), list(masks)
 
 
 def _tokenize_only(tokenizer: Any, messages: Sequence[dict]) -> list[int]:
@@ -126,13 +88,9 @@ def _tokenize_only(tokenizer: Any, messages: Sequence[dict]) -> list[int]:
             tokenize=True,
             add_generation_prompt=False,
         )
-    mapped_ids = _as_token_id_list(_mapping_value(out, "input_ids"))
-    if mapped_ids is not None:
-        return mapped_ids
-    ids = _as_token_id_list(out)
-    if ids is None:
-        raise ValueError("tokenizer.apply_chat_template did not return token ids")
-    return ids
+    if isinstance(out, dict):
+        return list(out.get("input_ids", []))
+    return list(out)
 
 
 def _truncate(
