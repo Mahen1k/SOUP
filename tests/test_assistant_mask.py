@@ -69,6 +69,50 @@ class _FakeTokenizer:
         return ids
 
 
+class _MappingLike:
+    """Tiny BatchEncoding-like mapping whose iteration yields keys."""
+
+    def __init__(self, data):
+        self._data = data
+
+    def get(self, key, default=None):
+        return self._data.get(key, default)
+
+    def __iter__(self):
+        return iter(self._data)
+
+
+class _MappingTokenizer(_FakeTokenizer):
+    def __init__(
+        self,
+        supports_assistant_mask: bool = True,
+        *,
+        force_zero_assistant_mask: bool = False,
+    ):
+        super().__init__(supports_assistant_mask=supports_assistant_mask)
+        self.force_zero_assistant_mask = force_zero_assistant_mask
+
+    def apply_chat_template(self, messages, tokenize=False, **kwargs):
+        text, ids, mask = self._render(messages)
+        if not tokenize:
+            return text
+        if kwargs.get("return_assistant_tokens_mask") and kwargs.get("return_dict"):
+            if not self.supports_assistant_mask:
+                raise TypeError(
+                    "this tokenizer does not support return_assistant_tokens_mask"
+                )
+            if self.force_zero_assistant_mask:
+                mask = [0] * len(ids)
+            return _MappingLike(
+                {
+                    "input_ids": ids,
+                    "attention_mask": [1] * len(ids),
+                    "assistant_masks": mask,
+                }
+            )
+        return _MappingLike({"input_ids": ids, "attention_mask": [1] * len(ids)})
+
+
 # ---------------------------------------------------------------------------
 # Schema field
 # ---------------------------------------------------------------------------
@@ -147,6 +191,35 @@ class TestPreferredPath:
         non_masked = [lab for lab in out["labels"] if lab != IGNORE_INDEX]
         # "A1" + "A2" = 4 chars
         assert len(non_masked) == 4
+
+    def test_batchencoding_like_preferred_output_is_unwrapped(self):
+        from soup_cli.data.loss_mask import IGNORE_INDEX, build_assistant_only_labels
+
+        tok = _MappingTokenizer(supports_assistant_mask=True)
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+        ]
+        out = build_assistant_only_labels(messages, tok)
+        assert all(isinstance(tok_id, int) for tok_id in out["input_ids"])
+        non_masked = [lab for lab in out["labels"] if lab != IGNORE_INDEX]
+        assert len(non_masked) == 2
+
+    def test_zero_assistant_mask_falls_back_without_key_tokens(self):
+        from soup_cli.data.loss_mask import IGNORE_INDEX, build_assistant_only_labels
+
+        tok = _MappingTokenizer(
+            supports_assistant_mask=True,
+            force_zero_assistant_mask=True,
+        )
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "World"},
+        ]
+        out = build_assistant_only_labels(messages, tok)
+        assert all(isinstance(tok_id, int) for tok_id in out["input_ids"])
+        assert "input_ids" not in out["input_ids"]
+        assert any(label != IGNORE_INDEX for label in out["labels"])
 
     def test_truncation_to_max_length(self):
         from soup_cli.data.loss_mask import build_assistant_only_labels
