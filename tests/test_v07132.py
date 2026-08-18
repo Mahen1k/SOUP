@@ -953,4 +953,4 @@ class TestAsrRecipes:
     def test_catalog_size_is_144(self):
         from soup_cli.recipes.catalog import RECIPES
 
-        assert len(RECIPES) == 144
+        assert len(RECIPES) == 145
