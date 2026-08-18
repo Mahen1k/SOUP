@@ -14,6 +14,14 @@ reproducing 70+ versions of notes.
 
 ### Fixed
 
+- **`measure_gemm_tflops` now records per-repeat samples and
+  `test_takes_the_best_repeat_not_the_first` verifies best-of-N selection within
+  a single measurement (#444 by @harshitthek in #451).** Comparing two separate
+  probe calls taken at different moments caused intermittent test failures on
+  developer GPU machines under background contention. `GemmCeiling` now preserves
+  `samples: tuple[float, ...]` and the test asserts `max(samples)` selection
+  deterministically.
+
 - **`soup data mix --live` handed every candidate proxy run a config it could
   not load (#442 by @blackcoderx in #445).** `_render_overlay_yaml` emitted `data.train` as a YAML
   list, the same shape #330 fixed in the recipe writer, but every `--live`
