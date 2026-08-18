@@ -846,11 +846,17 @@ class _TensorTok:
 
 
 class _FakeTarget:
-    """Greedy-generates a fixed continuation."""
+    """Greedy-generates a continuation, applying repetition penalty when != 1.0."""
 
-    def __init__(self, full_ids: list[int], n_prompt: int):
-        self._full_ids = full_ids
+    def __init__(
+        self,
+        full_ids: list[int],
+        n_prompt: int,
+        default_repetition_penalty: float = 1.2,
+    ):
+        self._full_ids = list(full_ids)
         self._n_prompt = n_prompt
+        self._default_repetition_penalty = default_repetition_penalty
         self.calls: list[dict] = []
 
     def parameters(self):
@@ -862,7 +868,33 @@ class _FakeTarget:
         import torch
 
         self.calls.append(kwargs)
-        return torch.tensor([self._full_ids])
+        rep_penalty = kwargs.get("repetition_penalty", self._default_repetition_penalty)
+        if rep_penalty is None:
+            rep_penalty = self._default_repetition_penalty
+
+        input_ids = kwargs.get("input_ids")
+        if input_ids is not None:
+            curr_ids = input_ids[0].cpu().tolist()
+        else:
+            curr_ids = list(self._full_ids[: self._n_prompt])
+
+        target_gen = self._full_ids[self._n_prompt :]
+        if not target_gen:
+            return torch.tensor([curr_ids])
+
+        generated = list(curr_ids)
+        for expected_tok in target_gen:
+            alt_tok = 99 if expected_tok != 99 else 98
+            logits = {expected_tok: 10.0, alt_tok: 9.0}
+            if rep_penalty != 1.0:
+                seen = set(generated)
+                for tok_id in list(logits.keys()):
+                    if tok_id in seen:
+                        logits[tok_id] = logits[tok_id] / rep_penalty
+            best_tok = max(logits.keys(), key=lambda t: logits[t])
+            generated.append(best_tok)
+
+        return torch.tensor([generated])
 
 
 class _FakeDraft:
@@ -965,7 +997,26 @@ class TestMeasureAcceptance:
             max_new_tokens=8,
         )
         assert target.calls[0]["do_sample"] is False
+        assert target.calls[0]["repetition_penalty"] == 1.0
         assert target.calls[0]["max_new_tokens"] == 8
+
+    def test_repetition_penalty_neutralized_for_self_acceptance(self):
+        """When target and draft are identical, repetition_penalty is neutralized (Refs #345)."""
+        from soup_cli.utils.draft import measure_acceptance
+
+        # Target generates [10, 11, 12] from prompt [10, 6].
+        # An identical draft produces predictions [10, 11, 12] for those positions.
+        identical_draft_argmax = [99, 10, 11, 12, 99]
+        target = _FakeTarget([10, 6, 10, 11, 12], 2)
+        draft = _FakeDraft(identical_draft_argmax)
+
+        accepted, total = measure_acceptance(
+            target, draft, _TensorTok([10, 6]), ["hello"], max_new_tokens=8
+        )
+        assert target.calls[0]["repetition_penalty"] == 1.0
+        assert total == 3
+        assert accepted == 3
+
 
 
 class TestMeasureThroughput:
@@ -1127,6 +1178,14 @@ class TestDraftDistillCli:
 
         monkeypatch.setattr(draft_cmd, "_vocab_size_of", _fake_vocab)
 
+        tok_target = _FakeTok(target_vocab)
+        tok_draft = _FakeTok(draft_vocab)
+
+        def _fake_tok(model_id: str, **kwargs):
+            return tok_target if "target" in model_id else tok_draft
+
+        monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", _fake_tok)
+
     def test_plan_only_writes_nothing(self, runner, in_tmp_cwd, monkeypatch):
         from soup_cli.commands.draft import app
 
@@ -1141,7 +1200,9 @@ class TestDraftDistillCli:
         assert "task: distill" in result.output
         assert not (in_tmp_cwd / "draftout").exists()
 
-    def test_vocab_mismatch_rejected(self, runner, in_tmp_cwd, monkeypatch):
+    def test_vocab_mismatch_routes_to_cross_tokenizer_uld(
+        self, runner, in_tmp_cwd, monkeypatch
+    ):
         from soup_cli.commands.draft import app
 
         self._patch_configs(monkeypatch, 49152, 151936)
@@ -1149,11 +1210,11 @@ class TestDraftDistillCli:
         result = runner.invoke(
             app,
             ["distill", "--target", "org/target", "--draft-base", "org/tiny",
-             "--data", data, "-o", "draftout"],
+             "--data", data, "-o", "draftout", "--plan-only"],
         )
-        assert result.exit_code == 1
-        assert "tokenizer" in result.output.lower()
-        assert "uld_strategy" in result.output
+        assert result.exit_code == 0
+        assert "uld_strategy: wasserstein_aligned" in result.output
+        assert "cross-tokenizer" in result.output.lower()
 
     def test_data_outside_cwd_rejected(self, runner, in_tmp_cwd, tmp_path_factory,
                                        monkeypatch):
@@ -1621,10 +1682,40 @@ class TestDraftMeasureCli:
         assert "60.0%" in result.output
         assert "below" in result.output.lower()
 
-    def test_mismatched_tokenizer_exits_one(self, runner, in_tmp_cwd, monkeypatch):
+    def test_mismatched_tokenizer_measures_cross_tokenizer(
+        self, runner, in_tmp_cwd, monkeypatch
+    ):
+        from soup_cli.commands import draft as draft_cmd
         from soup_cli.commands.draft import app
 
         self._patch_load(monkeypatch, compatible=False)
+        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (60, 100))
+        monkeypatch.setattr(draft_cmd, "measure_throughput", lambda *a, **k: 15.0)
+
+        prompts = self._prompts(in_tmp_cwd)
+        result = runner.invoke(
+            app,
+            ["measure", "--target", "org/target", "--draft", "org/tiny",
+             "--prompts", prompts],
+        )
+        assert result.exit_code == 0
+        assert "Cross-tokenizer draft detected" in result.output
+        assert "60.0%" in result.output
+
+    def test_mismatched_tokenizer_unsupported_uad_exits_one(
+        self, runner, in_tmp_cwd, monkeypatch
+    ):
+        from soup_cli.commands import draft as draft_cmd
+        from soup_cli.commands.draft import app
+
+        self._patch_load(monkeypatch, compatible=False)
+        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (60, 100))
+
+        def _boom(*a, **k):
+            raise RuntimeError("Universal Assisted Decoding requires transformers>=4.45.0")
+
+        monkeypatch.setattr(draft_cmd, "measure_throughput", _boom)
+
         prompts = self._prompts(in_tmp_cwd)
         result = runner.invoke(
             app,
@@ -1632,7 +1723,7 @@ class TestDraftMeasureCli:
              "--prompts", prompts],
         )
         assert result.exit_code == 1
-        assert "tokenizer" in result.output.lower()
+        assert "Universal Assisted Decoding" in result.output
 
     def test_prompts_outside_cwd_rejected(
         self, runner, in_tmp_cwd, tmp_path_factory, monkeypatch
